@@ -33,6 +33,8 @@ Usage:
                                             [--download [DIR]]
                                             [--extract [DIR]]
                                             [--extract-flat]
+                                            [--installed DIR] [--index SRC]
+                                            [--make-index]
                                             [--catalog]
 
 Examples:
@@ -40,22 +42,34 @@ Examples:
     python ms_store_download.py 9ndh0f2vhzx2 --download ~/Downloads
     python ms_store_download.py 9ndh0f2vhzx2 --download /tmp/pkgs --extract
     python ms_store_download.py 9ndh0f2vhzx2 --catalog
+    python ms_store_download.py 9ndh0f2vhzx2 --download /tmp/pkgs --installed /opt/app
 
 As a library: get_catalog_packages() checks for a new version in well under a
 second; get_latest_package() picks the newest version of one package, from the
 catalog or Windows Update; get_download_links(), download_package() and
-extract_package() fetch it.  All of them raise StoreError rather than exit.
+extract_package() fetch it -- download_package(installed=...) as only what
+changed since an installed version.  write_index() makes the chunk index that
+lets it find data that moved.  All of them raise StoreError rather than exit.
 """
 
 import argparse
 import base64
+import bisect
+import collections
+import concurrent.futures
 import hashlib
+import http.client
 import json
+import os
 import pathlib
 import platform
 import random
+import re
 import shutil
+import struct
 import sys
+import threading
+import time
 import zipfile
 import zlib
 from dataclasses import dataclass
@@ -64,8 +78,9 @@ from typing import Callable, Dict, List, Optional, Tuple
 from xml.etree import ElementTree as ET
 
 import ssl
-import urllib.request
 import urllib.error
+import urllib.parse
+import urllib.request
 
 # The WU endpoints chain to a Microsoft root that common Linux trust stores lack,
 # so they are reached unverified; check downloads against a digest instead.
@@ -957,12 +972,742 @@ def verify_sha256(filepath: pathlib.Path, digest_b64: str) -> bool:
     return base64.b64encode(h.digest()).decode() == digest_b64
 
 
+# --------------------------------------------------------- differential download
+#
+# The Store's own differential update.  Every MSIX holds an AppxBlockMap.xml:
+# each file cut into 64 KiB blocks, each block's SHA-256 and, when the file is
+# deflated, its compressed size -- and every block is deflated on its own, so
+# any one of them can be fetched by a Range request.  An installed package
+# still has its block map.  So every block of the new package whose hash the
+# installed one lists is made locally, and only the rest is fetched.
+#
+# What is written is the package itself, byte for byte, checked against its
+# SHA-256 like a full download.  That rests on three guesses, each checked
+# against a fetched sample before it is relied on:
+#
+# - a local header and a data descriptor say nothing the central directory
+#   does not, so they are written from it;
+# - the block map's LfhSize says each local header has no extra field;
+# - makeappx deflates each block with zlib level 6 ending in a full flush, so
+#   compressing a block we have gives the Store's bytes.  A zlib that
+#   compresses differently (zlib-ng) fails that check, and deflated blocks are
+#   then all fetched; stored ones are still reused.
+#
+# A wrong guess costs a digest mismatch and a full download, never a broken
+# package.  The file is written front to back, so a .part left by either kind
+# of download is a prefix of the package, and either picks up where it ends.
+#
+# Block hashes only find data that stayed at the same 64 KiB offset in its
+# file.  A chunk index of the new package (write_index) finds data that moved:
+# every file cut into content-defined chunks, each chunk's length and hash.
+# The installed file is cut the same way, and a block whose every byte lies in
+# a chunk we have is assembled from wherever those chunks sit now, then checked
+# against the block map's SHA-256 like any other.  The cuts are where a
+# two-byte pattern occurs, found by `re` (seconds per GB, where a rolling hash
+# in Python takes minutes), between a minimum and a maximum length.  A cut
+# depends only on the bytes since the last one, so the chunks resynchronise
+# just after an insertion.
+
+_BLOCK = 65536
+_BLOCKMAP_NS = "{http://schemas.microsoft.com/appx/2010/blockmap}"
+# Remote ranges closer than this are fetched as one: a request costs a round
+# trip, and a few KB we could have made ourselves cost less.
+_MERGE_GAP = 64 * 1024
+# Blocks compressed ahead of the writer.  Bounded, so memory stays a few MB.
+_LOOKAHEAD = 256
+_RETRIES = 4
+# A cut before every b"\xa7" followed by one of `span` consecutive bytes from
+# `lo` (1 in 65536/span positions in random-looking data), at least `min` and
+# at most `max` bytes from the last cut: ~8 KiB chunks.  The index records
+# these, so the installed files are cut as the index's maker cut the new ones.
+_CHUNKING = {"anchor": 0xA7, "lo": 0x10, "span": 8, "min": 2048, "max": 65536}
+_INDEX_MAGIC = b"MSIXIDX1"
+# Files smaller than this are one block or two; not worth indexing.
+_INDEX_MIN_SIZE = 2 * 65536
+_INDEX_MAX = 64 << 20
+_WINDOW = 8 << 20
+# makeappx ends each deflated file with an empty final block.
+_DEFLATE_END = b"\x03\x00"
+
+_LFH = struct.Struct("<IHHHHHIIIHH")
+_CDH = struct.Struct("<IHHHHHHIIIHHHHHII")
+_DD64 = struct.Struct("<IIQQ")
+
+
+def _b64sha256(data: bytes) -> str:
+    return base64.b64encode(hashlib.sha256(data).digest()).decode()
+
+
+class _HttpRange:
+    """Range requests over one kept-alive connection, which a few hundred
+    requests need: a fresh TCP connection each would cost more than the bytes."""
+
+    def __init__(self, url):
+        # Redirects are followed once, here.
+        req = urllib.request.Request(url, headers={"Range": "bytes=0-0"})
+        with urllib.request.urlopen(req, context=_SSL_CTX, timeout=TIMEOUT) as r:
+            if r.status != 206:
+                raise StoreError(f"the server ignores Range requests (HTTP {r.status})")
+            cr = r.headers.get("Content-Range", "")
+            try:
+                self.size = int(cr.rsplit("/", 1)[1])
+            except (IndexError, ValueError):
+                raise StoreError(f"no package size in Content-Range {cr!r}")
+            self.url = r.geturl()
+        u = urllib.parse.urlsplit(self.url)
+        self.https = u.scheme == "https"
+        self.host = u.netloc
+        self.path = u.path + ("?" + u.query if u.query else "")
+        self.conn = None
+        self.fetched = 0
+
+    def _connect(self):
+        if self.https:
+            return http.client.HTTPSConnection(self.host, timeout=TIMEOUT, context=_SSL_CTX)
+        return http.client.HTTPConnection(self.host, timeout=TIMEOUT)
+
+    def read(self, start, end, sink):
+        """Bytes [start, end), handed to sink as they arrive.  A dropped
+        connection resumes where it broke."""
+        pos, tries = start, 0
+        while pos < end:
+            try:
+                if self.conn is None:
+                    self.conn = self._connect()
+                self.conn.request("GET", self.path, headers={"Range": f"bytes={pos}-{end - 1}"})
+                r = self.conn.getresponse()
+                if r.status != 206:
+                    r.read()
+                    raise StoreError(f"HTTP {r.status} for a range of the package")
+                while pos < end:
+                    chunk = r.read(min(1 << 20, end - pos))
+                    if not chunk:
+                        raise http.client.IncompleteRead(b"")
+                    pos += len(chunk)
+                    self.fetched += len(chunk)
+                    sink(chunk)
+                if r.read(1):
+                    raise StoreError("the server sent more than the range asked for")
+                tries = 0
+            except (OSError, http.client.HTTPException) as e:
+                if self.conn is not None:
+                    self.conn.close()
+                    self.conn = None
+                tries += 1
+                if tries > _RETRIES:
+                    raise StoreError(f"fetching bytes {pos}-{end - 1} failed: {e}")
+                time.sleep(min(2 ** tries, 10))
+
+    def get(self, start, end):
+        out = []
+        self.read(start, end, out.append)
+        return b"".join(out)
+
+    def close(self):
+        if self.conn is not None:
+            self.conn.close()
+            self.conn = None
+
+
+_Entry = collections.namedtuple("_Entry", "name version flag method time date crc csize usize offset")
+
+
+def _read_central_directory(src):
+    """(entries by offset, central directory offset, its bytes, and the bytes
+    after it when the tail fetched to find it already holds them)."""
+    tail_len = min(src.size, 65536 + 22)
+    tail = src.get(src.size - tail_len, src.size)
+    i = tail.rfind(b"PK\x05\x06")
+    if i < 0:
+        raise StoreError("no end of central directory record")
+    (_, _, _, _, count, cd_size, cd_off, _) = struct.unpack("<IHHHHIIH", tail[i:i + 22])
+    if 0xFFFFFFFF in (cd_size, cd_off) or count == 0xFFFF:
+        j = i - 20
+        if j < 0 or tail[j:j + 4] != b"PK\x06\x07":
+            raise StoreError("no zip64 end of central directory locator")
+        (rec_off,) = struct.unpack("<Q", tail[j + 8:j + 16])
+        rec = src.get(rec_off, rec_off + 56)
+        if rec[:4] != b"PK\x06\x06":
+            raise StoreError("no zip64 end of central directory record")
+        count, cd_size, cd_off = struct.unpack("<QQQ", rec[32:56])
+    cd = src.get(cd_off, cd_off + cd_size)
+    trail = src.size - cd_off - cd_size
+    trailer = tail[len(tail) - trail:] if 0 < trail <= len(tail) else b""
+    entries, p = [], 0
+    for _ in range(count):
+        f = _CDH.unpack_from(cd, p)
+        if f[0] != 0x02014B50:
+            raise StoreError("bad central directory entry")
+        (_, _made, version, flag, method, mtime, mdate, crc, csize, usize,
+         n, m, k, _disk, _iattr, _eattr, offset) = f
+        name = cd[p + 46:p + 46 + n].decode("utf-8")
+        extra = cd[p + 46 + n:p + 46 + n + m]
+        p += 46 + n + m + k
+        # Zip64 extended information: the fields that overflowed, in order.
+        q = 0
+        while q + 4 <= len(extra):
+            tag, ln = struct.unpack_from("<HH", extra, q)
+            if tag == 1:
+                vals = iter(struct.unpack_from(f"<{ln // 8}Q", extra, q + 4))
+                if usize == 0xFFFFFFFF:
+                    usize = next(vals)
+                if csize == 0xFFFFFFFF:
+                    csize = next(vals)
+                if offset == 0xFFFFFFFF:
+                    offset = next(vals)
+            q += 4 + ln
+        entries.append(_Entry(name, version, flag, method, mtime, mdate, crc, csize, usize, offset))
+    entries.sort(key=lambda e: e.offset)
+    return entries, cd_off, cd, trailer
+
+
+def _local_header(e):
+    """The local header makeappx writes for an entry with a data descriptor."""
+    name = e.name.encode("utf-8")
+    return _LFH.pack(0x04034B50, e.version, e.flag, e.method, e.time, e.date, 0, 0, 0, len(name), 0) + name
+
+
+def _data_descriptor(e):
+    return _DD64.pack(0x08074B50, e.crc, e.csize, e.usize)
+
+
+def _parse_blockmap(xml):
+    """{name: (size, lfh_size, [(hash, compressed size or None)])}"""
+    files = {}
+    for f in ET.fromstring(xml).iter(_BLOCKMAP_NS + "File"):
+        blocks = [(b.get("Hash"), int(b.get("Size")) if b.get("Size") else None)
+                  for b in f.iter(_BLOCKMAP_NS + "Block")]
+        files[f.get("Name")] = (int(f.get("Size")), int(f.get("LfhSize")), blocks)
+    return files
+
+
+def _zip_name(blockmap_name):
+    return blockmap_name.replace("\\", "/")
+
+
+def _local_index(installed, renames):
+    """{block hash: (path, offset, length)} for every block the installed
+    package's block map lists in a file that is still there."""
+    with open(os.path.join(installed, "AppxBlockMap.xml"), "rb") as f:
+        files = _parse_blockmap(f.read())
+    index = {}
+    for name, (size, _lfh, blocks) in files.items():
+        rel = _zip_name(name)
+        path = os.path.join(installed, renames.get(rel, rel))
+        try:
+            if os.path.getsize(path) != size:
+                continue
+        except OSError:
+            continue
+        for i, (h, _c) in enumerate(blocks):
+            index.setdefault(h, (path, i * _BLOCK, min(_BLOCK, size - i * _BLOCK)))
+    return index
+
+
+def _deflate_block(data):
+    """One block, as makeappx deflates it: on its own, zlib level 6, ending in
+    a full flush."""
+    c = zlib.compressobj(6, zlib.DEFLATED, -15)
+    return c.compress(data) + c.flush(zlib.Z_FULL_FLUSH)
+
+
+def _chunks(f, chunking):
+    """(offset, length, 8-byte hash) of each content-defined chunk of file f."""
+    anchor = re.compile(re.escape(bytes([chunking["anchor"]])) + b"[" + re.escape(bytes([chunking["lo"]]))
+                        + b"-" + re.escape(bytes([chunking["lo"] + chunking["span"] - 1])) + b"]")
+    mn, mx = chunking["min"], chunking["max"]
+    buf, base, start, eof = b"", 0, 0, False
+    while True:
+        while not eof and len(buf) - start < mx + 2:
+            more = f.read(_WINDOW)
+            if not more:
+                eof = True
+            else:
+                buf, base, start = buf[start:] + more, base + start, 0
+        n = len(buf)
+        if start >= n:
+            return
+        m = anchor.search(buf, start + mn, min(start + mx + 1, n))
+        cut = m.start() if m else min(start + mx, n)
+        yield base + start, cut - start, hashlib.blake2b(memoryview(buf)[start:cut], digest_size=8).digest()
+        start = cut
+
+
+def write_index(package: pathlib.Path, out: Optional[pathlib.Path] = None) -> pathlib.Path:
+    """Write the chunk index of a package file, which lets
+    :func:`download_package` find data that moved in the installed files.
+
+    The index holds the package's size and SHA256, and the length and an
+    8-byte hash of each ~8 KiB chunk of each file: nothing of the content.
+
+    :param package: The ``.msix`` / ``.appx`` file.
+    :type package: pathlib.Path
+    :param out: Where to write it; defaults to *package* with ``.idx`` appended.
+    :type out: pathlib.Path or None
+    :returns: The path written.
+    :rtype: pathlib.Path
+    :raises StoreError: If the package cannot be read.
+    """
+    package = pathlib.Path(package)
+    out = pathlib.Path(out) if out else package.with_name(package.name + ".idx")
+    h = hashlib.sha256()
+    files, body = [], []
+    try:
+        with open(package, "rb") as f:
+            for piece in iter(lambda: f.read(1 << 20), b""):
+                h.update(piece)
+        with zipfile.ZipFile(package) as zf:
+            for info in sorted(zf.infolist(), key=lambda i: i.header_offset):
+                if info.file_size < _INDEX_MIN_SIZE or info.filename.startswith("Appx"):
+                    continue
+                with zf.open(info) as f:
+                    got = list(_chunks(f, _CHUNKING))
+                files.append({"name": info.filename, "size": info.file_size, "chunks": len(got)})
+                body.append(struct.pack(f"<{len(got)}I", *(ln for _, ln, _ in got)))
+                body.append(b"".join(d for _, _, d in got))
+        header = json.dumps({"version": 1, "package": package.name,
+                             "size": package.stat().st_size,
+                             "sha256": base64.b64encode(h.digest()).decode(),
+                             "chunking": _CHUNKING, "files": files}).encode()
+        with open(out, "wb") as f:
+            f.write(_INDEX_MAGIC + zlib.compress(struct.pack("<I", len(header)) + header + b"".join(body), 9))
+    except (OSError, zipfile.BadZipFile, zlib.error) as e:
+        raise StoreError(f"Could not index {package.name}: {e}") from e
+    return out
+
+
+def read_index(data: bytes) -> Dict:
+    """Parse a chunk index written by :func:`write_index`.
+
+    :param data: The index file's bytes.
+    :type data: bytes
+    :returns: Dict with ``"sha256"`` and ``"size"`` of the package it
+        describes, ``"chunking"``, and ``"files"``: ``{name: (size,
+        [(offset, length, hash)])}``.
+    :rtype: dict
+    :raises StoreError: If *data* is not a well-formed chunk index.
+    """
+    try:
+        if not data.startswith(_INDEX_MAGIC):
+            raise ValueError("not a chunk index")
+        raw = zlib.decompress(data[len(_INDEX_MAGIC):])
+        (hlen,) = struct.unpack_from("<I", raw)
+        header = json.loads(raw[4:4 + hlen])
+        if header.get("version") != 1:
+            raise ValueError(f"chunk index version {header.get('version')!r}")
+        files, p = {}, 4 + hlen
+        for f in header["files"]:
+            n = f["chunks"]
+            lengths = struct.unpack_from(f"<{n}I", raw, p)
+            p += 4 * n
+            hashes, p = raw[p:p + 8 * n], p + 8 * n
+            if len(hashes) != 8 * n or sum(lengths) != f["size"]:
+                raise ValueError(f"chunk index entry for {f['name']} is truncated")
+            out, off = [], 0
+            for i, ln in enumerate(lengths):
+                out.append((off, ln, hashes[8 * i:8 * i + 8]))
+                off += ln
+            files[f["name"]] = (f["size"], out)
+        header["files"] = files
+        return header
+    except (ValueError, KeyError, TypeError, struct.error, zlib.error) as e:
+        raise StoreError(f"bad chunk index: {e}") from e
+
+
+def fetch_index(source: str, file_name: str, digest: str,
+                log: Optional[Callable[[str], None]] = None) -> Optional[Dict]:
+    """The chunk index of package *file_name*, as :func:`read_index` returns
+    it, from ``<source>/<file_name>.idx``.
+
+    :param source: A directory, or an ``http(s)://`` URL prefix.
+    :type source: str
+    :param file_name: The package's file name.
+    :type file_name: str
+    :param digest: The package's SHA256, base64-encoded: an index for another
+        package is not returned.
+    :type digest: str
+    :param log: Called with a line saying why no index was returned, if none was.
+    :type log: callable or None
+    :returns: The index, or ``None`` if there is none usable: a download
+        without one still works, it only finds less.
+    :rtype: dict or None
+    """
+    where = str(source).rstrip("/") + "/" + file_name + ".idx"
+    log = log or (lambda line: None)
+    try:
+        if where.startswith(("http://", "https://")):
+            with urllib.request.urlopen(where, timeout=TIMEOUT) as r:
+                data = r.read(_INDEX_MAX + 1)
+        else:
+            with open(where, "rb") as f:
+                data = f.read(_INDEX_MAX + 1)
+        if len(data) > _INDEX_MAX:
+            raise StoreError(f"larger than {_INDEX_MAX >> 20} MB")
+        index = read_index(data)
+    except Exception as e:
+        log(f"no chunk index from {where} ({type(e).__name__}: {e})")
+        return None
+    if index.get("sha256") != digest:
+        log(f"the chunk index at {where} is for another package; not using it")
+        return None
+    return index
+
+
+def _moved_blocks(path, size, blocks, wanted, index_file, chunking):
+    """{block number: [(path, offset, length)]} for the blocks in wanted that
+    the installed file at path holds, at any offset."""
+    _, new_chunks = index_file
+    with open(path, "rb") as f:
+        old = {}
+        for off, ln, digest in _chunks(f, chunking):
+            old.setdefault(digest, (off, ln))
+    starts = [off for off, _, _ in new_chunks]
+    out = {}
+    for i in wanted:
+        a, b = i * _BLOCK, min((i + 1) * _BLOCK, size)
+        k = bisect.bisect_right(starts, a) - 1
+        pieces = []
+        while k < len(new_chunks) and new_chunks[k][0] < b:
+            off, ln, digest = new_chunks[k]
+            found = old.get(digest)
+            if not found or found[1] != ln:
+                pieces = None
+                break
+            lo, hi = max(a, off), min(b, off + ln)
+            start = found[0] + lo - off
+            if pieces and pieces[-1][1] + pieces[-1][2] == start:
+                pieces[-1] = (path, pieces[-1][1], pieces[-1][2] + hi - lo)
+            else:
+                pieces.append((path, start, hi - lo))
+            k += 1
+        if pieces:
+            out[i] = pieces
+    return out
+
+
+class _Local:
+    """Reads and recompresses blocks of the installed package, from any thread."""
+
+    def __init__(self):
+        self.files = {}
+        self.lock = threading.Lock()
+
+    def read(self, path, offset, length):
+        with self.lock:
+            f = self.files.get(path)
+            if f is None:
+                f = self.files[path] = open(path, "rb")
+            if not hasattr(os, "pread"):
+                f.seek(offset)
+                return f.read(length)
+        return os.pread(f.fileno(), length, offset)
+
+    def make(self, job):
+        """The bytes job describes, or None if the installed file no longer
+        holds them, or they would not come out the same."""
+        _, _start, _end, (pieces, digest, method, csize) = job
+        try:
+            data = b"".join(self.read(path, off, ln) for path, off, ln in pieces)
+        except OSError:
+            return None
+        if len(data) != sum(ln for _, _, ln in pieces) or _b64sha256(data) != digest:
+            return None
+        if method == 0:
+            return data
+        out = _deflate_block(data)
+        return out if len(out) == csize else None
+
+    def close(self):
+        for f in self.files.values():
+            f.close()
+        self.files.clear()
+
+
+def _plan(src, installed, renames, log, index=None):
+    """The package as a list of jobs, front to back, each one of
+    ("remote", start, end, None), ("bytes", start, end, data) or
+    ("local", start, end, ([(path, offset, length)], hash, method, csize))."""
+    entries, cd_off, cd, after_cd = _read_central_directory(src)
+    by_name = {e.name: e for e in entries}
+    bm_entry = by_name.get("AppxBlockMap.xml")
+    if bm_entry is None or bm_entry.method not in (0, 8):
+        raise StoreError("the package has no AppxBlockMap.xml")
+    head = src.get(bm_entry.offset, bm_entry.offset + _LFH.size)
+    n, m = struct.unpack_from("<HH", head, 26)
+    start = bm_entry.offset + _LFH.size + n + m
+    raw = src.get(start, start + bm_entry.csize)
+    new_map = _parse_blockmap(raw if bm_entry.method == 0 else zlib.decompress(raw, -15))
+    have = _local_index(installed, renames)
+    if not have:
+        raise StoreError("the installed package has no usable block map")
+
+    def info_of(e):
+        return new_map.get(e.name.replace("/", "\\"))
+
+    # The guesses this rests on, checked against the real thing.
+    first = entries[0]
+    headers_ok = first.flag & 8 and src.get(
+        first.offset, first.offset + _LFH.size + len(first.name.encode())) == _local_header(first)
+    if not headers_ok:
+        log("local headers are not what makeappx writes; fetching them")
+    deflate_ok = False
+    for e in entries:
+        info = info_of(e)
+        if e.method != 8 or not info:
+            continue
+        size, lfh, blocks = info
+        for i, (h, c) in enumerate(blocks):
+            if h in have and c:
+                path, off, ln = have[h]
+                with open(path, "rb") as f:
+                    f.seek(off)
+                    data = f.read(ln)
+                if _b64sha256(data) != h:
+                    continue
+                at = e.offset + lfh + sum(x for _, x in blocks[:i])
+                deflate_ok = src.get(at, at + c) == _deflate_block(data)
+                break
+        else:
+            continue
+        break
+    if not deflate_ok:
+        log(f"this zlib ({zlib.ZLIB_RUNTIME_VERSION}) does not compress as makeappx does; "
+            "deflated blocks all come over the network")
+
+    if index is not None and index["size"] != src.size:
+        log("the chunk index is for another package; not using it")
+        index = None
+    moved_total, t = 0, time.monotonic()
+
+    jobs = []
+
+    def remote(a, b):
+        if b > a:
+            jobs.append(("remote", a, b, None))
+
+    pos = 0
+    for k, e in enumerate(entries):
+        nxt = entries[k + 1].offset if k + 1 < len(entries) else cd_off
+        info = info_of(e)
+        lfh_len = _LFH.size + len(e.name.encode("utf-8"))
+        if pos != e.offset or not info or not e.flag & 8 or e.method not in (0, 8):
+            remote(pos, nxt)
+            pos = nxt
+            continue
+        size, lfh, blocks = info
+        sizes = [c if e.method == 8 else min(_BLOCK, size - i * _BLOCK) for i, (_, c) in enumerate(blocks)]
+        end = _DEFLATE_END if e.method == 8 else b""
+        if (lfh != lfh_len or size != e.usize or None in sizes or sum(sizes) + len(end) != e.csize
+                or e.offset + lfh + e.csize + _DD64.size != nxt):
+            remote(pos, nxt)
+            pos = nxt
+            continue
+        if headers_ok:
+            jobs.append(("bytes", pos, pos + lfh, _local_header(e)))
+        else:
+            remote(pos, pos + lfh)
+        pos += lfh
+        usable = e.method == 0 or deflate_ok
+        moved = {}
+        wanted = [i for i, (h, _c) in enumerate(blocks) if h not in have]
+        if index is not None and usable and wanted and e.name in index["files"]:
+            old = os.path.join(installed, renames.get(e.name, e.name))
+            if os.path.isfile(old):
+                moved = _moved_blocks(old, size, blocks, wanted, index["files"][e.name], index["chunking"])
+                moved_total += sum(sizes[i] for i in moved)
+        for i, ((h, _c), c) in enumerate(zip(blocks, sizes)):
+            src_block = have.get(h)
+            if src_block and usable:
+                jobs.append(("local", pos, pos + c, ([src_block], h, e.method, c)))
+            elif i in moved:
+                jobs.append(("local", pos, pos + c, (moved[i], h, e.method, c)))
+            else:
+                remote(pos, pos + c)
+            pos += c
+        if end:
+            jobs.append(("bytes", pos, pos + len(end), end))
+            pos += len(end)
+        if headers_ok:
+            jobs.append(("bytes", pos, pos + _DD64.size, _data_descriptor(e)))
+        else:
+            remote(pos, pos + _DD64.size)
+        pos += _DD64.size
+    if pos != cd_off:
+        raise StoreError("entries do not end where the central directory starts")
+    if index is not None:
+        log(f"the chunk index found {moved_total / 1e6:.0f} MB that moved in the installed files "
+            f"({time.monotonic() - t:.0f} s)")
+    jobs.append(("bytes", cd_off, cd_off + len(cd), cd))
+    pos = cd_off + len(cd)
+    if after_cd:
+        jobs.append(("bytes", pos, src.size, after_cd))
+    else:
+        remote(pos, src.size)
+    return _coalesce(jobs)
+
+
+def _coalesce(jobs):
+    """Neighbouring remote ranges as one request, and what little lies between
+    two of them fetched too, rather than paying a round trip to skip it."""
+    out = []
+    for job in jobs:
+        if job[0] == "remote" and out:
+            j, gap = len(out), 0
+            while j > 0 and out[j - 1][0] != "remote" and gap + out[j - 1][2] - out[j - 1][1] <= _MERGE_GAP:
+                gap += out[j - 1][2] - out[j - 1][1]
+                j -= 1
+            if j > 0 and out[j - 1][0] == "remote":
+                start = out[j - 1][1]
+                del out[j - 1:]
+                out.append(("remote", start, job[2], None))
+                continue
+        out.append(job)
+    return out
+
+
+def _build(src, part, installed, renames, progress, log, index=None):
+    """Write the package src reads into part, reusing what installed has.
+
+    Returns (bytes fetched, package size, base64 SHA-256 of what part now
+    holds); the digest is the caller's to check.  progress(fetched, to_fetch)
+    is called as it goes, and an exception it raises stops the build.
+    """
+    # Where the first block deflated here went: only the final digest vouches
+    # for what follows, so a failed build leaves part no longer than this.
+    unchecked = None
+    try:
+        jobs = _plan(src, str(installed), renames, log, index)
+        to_fetch = sum(b - a for kind, a, b, _ in jobs if kind == "remote")
+        log(f"differential download: {to_fetch / 1e6:.0f} of {src.size / 1e6:.0f} MB to fetch, "
+            "the rest from the installed package")
+
+        # What an earlier run left: a prefix of this very file, whichever way
+        # it was written.  Cut back to a job boundary and carry on.
+        have = os.path.getsize(part) if os.path.exists(part) else 0
+        keep = max([a for _, a, _, _ in jobs if a <= min(have, src.size)] or [0])
+        h = hashlib.sha256()
+        with open(part, "ab") as f:
+            f.truncate(keep)
+        with open(part, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        jobs = [j for j in jobs if j[1] >= keep]
+        if keep:
+            log(f"resuming at {keep / 1e6:.0f} MB")
+
+        local = _Local()
+        fetched_before = src.fetched
+        done = keep
+        with open(part, "ab") as out, \
+                concurrent.futures.ThreadPoolExecutor(max(1, min(8, os.cpu_count() or 1))) as pool:
+
+            def write(data):
+                nonlocal done
+                out.write(data)
+                h.update(data)
+                done += len(data)
+
+            def emit(job, fut):
+                nonlocal unchecked
+                kind, a, b, data = job
+                if kind == "local":
+                    data = fut.result()
+                    if data is None:
+                        src.read(a, b, write)
+                        return
+                    if job[3][2] == 8 and unchecked is None:
+                        unchecked = a
+                if kind == "remote":
+                    src.read(a, b, write)
+                else:
+                    write(data)
+                if progress:
+                    progress(src.fetched - fetched_before, to_fetch)
+
+            pending = collections.deque()
+            try:
+                for job in jobs:
+                    pending.append((job, pool.submit(local.make, job) if job[0] == "local" else None))
+                    while len(pending) > _LOOKAHEAD:
+                        emit(*pending.popleft())
+                while pending:
+                    emit(*pending.popleft())
+            finally:
+                for _, fut in pending:
+                    if fut:
+                        fut.cancel()
+                pool.shutdown(wait=True)
+                local.close()
+                out.flush()
+                os.fsync(out.fileno())
+        if done != src.size:
+            raise StoreError(f"wrote {done} bytes of a {src.size}-byte package")
+        return src.fetched, src.size, base64.b64encode(h.digest()).decode()
+    except BaseException:
+        if unchecked is not None and os.path.exists(part) and os.path.getsize(part) > unchecked:
+            os.truncate(part, unchecked)
+        raise
+    finally:
+        src.close()
+
+
+def _download_differential(pkg, dest, part, installed, renames, index_source,
+                           progress_callback, log, src=None):
+    """Build dest from installed and the blocks it lacks.  True once dest is
+    there and verified; False to download it whole."""
+    digest = pkg.get("Digest")
+    if not digest:
+        log(f"no SHA256 for {dest.name}, which a differential download needs")
+        return False
+    if not (pathlib.Path(installed) / "AppxBlockMap.xml").is_file():
+        log(f"{installed} holds no AppxBlockMap.xml")
+        return False
+    raised = []
+
+    def progress(done, total):
+        try:
+            progress_callback(done, total)
+        except BaseException as e:
+            raised.append(e)
+            raise
+
+    t = time.monotonic()
+    try:
+        index = fetch_index(index_source, dest.name, digest, log) if index_source else None
+        src = src or _HttpRange(pkg["Url"])
+        fetched, size, got = _build(src, str(part), installed, renames or {},
+                                    progress if progress_callback else None, log, index=index)
+    except Exception as e:
+        if raised and e is raised[0]:
+            raise
+        log(f"differential download failed ({type(e).__name__}: {e}); downloading the whole package")
+        return False
+    if got != digest:
+        log("the package built from the installed one does not match its SHA256; "
+            "downloading the whole package")
+        part.unlink()
+        return False
+    part.replace(dest)
+    log(f"built from the installed package in {time.monotonic() - t:.0f} s: "
+        f"{fetched / 1e6:.0f} of {size / 1e6:.0f} MB downloaded")
+    return True
+
+
 def download_package(
     pkg: Dict,
     download_dir: pathlib.Path,
     progress_callback: Optional[Callable[[int, int], None]] = None,
+    installed: Optional[pathlib.Path] = None,
+    renames: Optional[Dict[str, str]] = None,
+    index_source: Optional[str] = None,
+    log: Optional[Callable[[str], None]] = None,
 ) -> pathlib.Path:
     """Download one package resolved by :func:`get_download_links` into *download_dir*.
+
+    Given *installed*, an unpacked earlier version of the package, only the
+    blocks it lacks are downloaded and the rest is made from it, the way the
+    Store updates a package; the result is the same file, checked the same
+    way.  Should that fail for any reason, the whole package is downloaded.
 
     The file is written to ``<name>.part`` and renamed to its final name only once
     its SHA256 matches (when a digest is available).  A ``.part`` left by an
@@ -978,6 +1723,19 @@ def download_package(
         arrives; ``total_bytes`` is ``0`` if unknown.  An exception it raises stops
         the download and propagates, keeping the ``.part`` file for a later resume.
     :type progress_callback: callable or None
+    :param installed: Directory of the unpacked installed package, holding its
+        ``AppxBlockMap.xml``.  Needs a ``"Digest"``.  The progress callback then
+        counts the bytes to download, not the package's.
+    :type installed: pathlib.Path or None
+    :param renames: ``{name in the package: name in installed}`` for files
+        renamed since they were unpacked, with ``/`` separators.
+    :type renames: dict or None
+    :param index_source: Where to look for the new package's chunk index
+        (:func:`write_index`), as in :func:`fetch_index`.  With one, data that
+        moved within a file is found too.  A missing index is not an error.
+    :type index_source: str or None
+    :param log: Called with a line on what the differential download does.
+    :type log: callable or None
     :returns: Path of the downloaded file.
     :rtype: pathlib.Path
     :raises StoreError: If the download fails or the digest does not match.  A
@@ -993,6 +1751,11 @@ def download_package(
             return dest
         dest.unlink()
 
+    if installed is not None and _download_differential(
+            pkg, dest, part, installed, renames, index_source, progress_callback,
+            log or (lambda line: None)):
+        return dest
+
     have = part.stat().st_size if part.exists() else 0
     req = urllib.request.Request(pkg["Url"])
     if have:
@@ -1007,7 +1770,7 @@ def download_package(
             part.replace(dest)
             return dest
         part.unlink()
-        return download_package(pkg, download_dir, progress_callback)
+        return download_package(pkg, download_dir, progress_callback, log=log)
     except OSError as e:
         raise StoreError(f"Download failed for {dest.name}: {e}") from e
 
@@ -1082,6 +1845,9 @@ def download_packages(
     download_dir: pathlib.Path,
     extract_dir: Optional[pathlib.Path] = None,
     extract_flat: bool = False,
+    installed: Optional[pathlib.Path] = None,
+    index_source: Optional[str] = None,
+    make_index: bool = False,
 ) -> List[pathlib.Path]:
     """Download resolved packages to *download_dir*, printing progress.
 
@@ -1105,6 +1871,13 @@ def download_packages(
     :param extract_flat: When ``True``, extract directly into *extract_dir*
         instead of creating a per-package sub-directory.  Defaults to ``False``.
     :type extract_flat: bool
+    :param installed: An unpacked installed version, to download only what
+        changed since; see :func:`download_package`.
+    :type installed: pathlib.Path or None
+    :param index_source: Where to find chunk indexes; see :func:`download_package`.
+    :type index_source: str or None
+    :param make_index: Write each package's chunk index beside it (:func:`write_index`).
+    :type make_index: bool
     :returns: Paths of the downloaded files.
     :rtype: list[pathlib.Path]
     :raises StoreError: After trying every package, if any failed.
@@ -1122,13 +1895,22 @@ def download_packages(
             print(f"  Downloading {file_name} ...")
             _download_progress_callback.last_printed = -1
             try:
-                dest = download_package(pkg, download_dir, _download_progress_callback)
+                dest = download_package(pkg, download_dir, _download_progress_callback,
+                                        installed=installed, index_source=index_source,
+                                        log=lambda line: print(f"\n  {line}"))
             except StoreError as exc:
                 print(f"\n  Error: {exc}", file=sys.stderr)
                 failed.append(file_name)
                 continue
             print()
         downloaded.append(dest)
+
+        if make_index:
+            try:
+                print(f"  Indexed -> {write_index(dest)}")
+            except StoreError as exc:
+                print(f"  Error: {exc}", file=sys.stderr)
+                failed.append(file_name)
 
         if extract_dir is not None:
             pkg_extract_dir = extract_dir if extract_flat else extract_dir / dest.stem
@@ -1241,6 +2023,29 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--installed",
+        metavar="DIR",
+        help=(
+            "An unpacked installed version of the package: download only the blocks "
+            "it lacks, as the Store does for an update, and make the rest from it. "
+            "Requires --download."
+        ),
+    )
+    parser.add_argument(
+        "--index",
+        metavar="SRC",
+        help=(
+            "A directory or URL prefix holding <package file name>.idx, the new "
+            "package's chunk index (--make-index), with which --installed also finds "
+            "data that moved within a file."
+        ),
+    )
+    parser.add_argument(
+        "--make-index",
+        action="store_true",
+        help="Write each downloaded package's chunk index beside it, as <package>.idx. Requires --download.",
+    )
+    parser.add_argument(
         "--catalog",
         action="store_true",
         help=(
@@ -1263,6 +2068,10 @@ def main() -> None:
             sys.exit(1)
         raw = args.extract
         extract_dir = (pathlib.Path(raw) if raw else download_dir).expanduser().resolve()
+
+    if (args.installed or args.make_index) and download_dir is None:
+        print("Error: --installed and --make-index require --download", file=sys.stderr)
+        sys.exit(1)
 
     if args.catalog and download_dir is not None:
         print("Error: --catalog gives no download URL; drop --download", file=sys.stderr)
@@ -1304,7 +2113,9 @@ def main() -> None:
                 print()
         else:
             print(f"Downloading to {download_dir} ...")
-            download_packages(results, download_dir, extract_dir, extract_flat=args.extract_flat)
+            installed = pathlib.Path(args.installed).expanduser().resolve() if args.installed else None
+            download_packages(results, download_dir, extract_dir, extract_flat=args.extract_flat,
+                              installed=installed, index_source=args.index, make_index=args.make_index)
     except StoreError as e:
         print(f"\nError: {e}", file=sys.stderr)
         sys.exit(1)
